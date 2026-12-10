@@ -7,11 +7,21 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
-#include "Base64.h"
+#include <base64.h>   // ESP32 core's base64 (lowercase). "Base64.h" is a different library.
 #include <time.h>
 
-// ================= USER CONFIGURATION =================
+// ================= SECRETS (FILL THESE IN) ============
+// WiFi name/password, GitHub token, repo and device ID live in secrets.h,
+// which is NOT committed to git (see .gitignore).
+// To set it up: copy secrets.example.h to secrets.h in this same folder,
+// then open secrets.h and fill in your values.
+#if __has_include("secrets.h")
+  #include "secrets.h"
+#else
+  #error "secrets.h is missing. Copy secrets.example.h to secrets.h in the sketch folder and fill in your WiFi, GitHub token and device ID."
+#endif
 
+// ================= USER CONFIGURATION =================
 
 // 1. Set how often you want a measurement uploaded (in milliseconds)
 // Examples: 10 min = 600000UL | 15 min = 900000UL | 1 hour = 3600000UL
@@ -39,7 +49,7 @@ const unsigned long WARMUP_ENV_MS = 3UL * 1000UL;         // 3 seconds for BME28
 // ================= CALIBRATION CONSTANTS ==============
 const float ADC_MAX      = 4095.0;
 const float ADC_VREF     = 3.3;
-const float DIVIDER_GAIN = 2.0;      // (10k + 20k) / 20k
+const float DIVIDER_GAIN = 2.0;      // Divider ratio, confirmed 2.0 for this board
 
 float PH_SLOPE  = 9.48;
 float PH_OFFSET = -14.42;
@@ -54,6 +64,7 @@ bool mqPowered  = false;
 bool phPowered  = false;
 bool envPowered = false;
 bool firstRun   = true;
+bool bmeOK      = false;
 
 // ================= HELPER FUNCTIONS ===================
 void setMQPower(bool on) {
@@ -76,9 +87,8 @@ void setEnvPower(bool on) {
   envPowered = on;
   if (on) {
     delay(50); // Brief rail settle before I2C/OneWire init
-    if (!bme.begin(0x76)) {
-      bme.begin(0x77);
-    }
+    bmeOK = bme.begin(0x76) || bme.begin(0x77);
+    if (!bmeOK) Serial.println("[BME280] Not found at 0x76 or 0x77");
     ds18b20.begin();
   }
   Serial.println(on ? "[PWR] BME280 & DS18B20 ON" : "[PWR] BME280 & DS18B20 OFF");
@@ -98,10 +108,20 @@ void ensureWiFi() {
   Serial.println(WiFi.status() == WL_CONNECTED ? " Connected!" : " Failed!");
 }
 
+// Waits for NTP time. Returns false if the clock is still not set.
+bool ensureTime(uint32_t timeoutMs = 15000) {
+  struct tm timeinfo;
+  if (getLocalTime(&timeinfo, 100)) return true;
+  ensureWiFi();
+  if (WiFi.status() != WL_CONNECTED) return false;
+  configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+  return getLocalTime(&timeinfo, timeoutMs);
+}
+
 String getTimestampFilename() {
   struct tm timeinfo;
   if (!getLocalTime(&timeinfo)) {
-    return "data/unknown_" + String(millis()) + ".json";
+    return "";
   }
   char filename[64];
   // Includes seconds (%S) so unique files are always created without GitHub SHA conflicts
@@ -112,7 +132,7 @@ String getTimestampFilename() {
 String getISOTimestamp() {
   struct tm timeinfo;
   if (!getLocalTime(&timeinfo)) {
-    return "1970-01-01T00:00:00+07:00";
+    return "";
   }
   char iso[32];
   strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S+07:00", &timeinfo);
@@ -129,54 +149,75 @@ float readVoltage(int pin, int samples = 20) {
   return (raw / ADC_MAX) * ADC_VREF * DIVIDER_GAIN;
 }
 
-void uploadToGitHub(const String& jsonData, const String& filePath) {
+// PUTs one new file into the repo via the GitHub Contents API.
+// No "sha" is sent because every filename is new (it includes seconds).
+// Returns true on HTTP 201 (created).
+bool uploadToGitHub(const String& jsonData, const String& filePath) {
   ensureWiFi();
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("[GitHub] Aborted upload: No WiFi.");
-    return;
+    return false;
   }
 
   Serial.println("[GitHub] Uploading to " + filePath);
   WiFiClientSecure client;
-  client.setInsecure(); // Prototype only
+  client.setInsecure(); // Skips server certificate check. Traffic is still encrypted.
 
   HTTPClient http;
   String url = "https://api.github.com/repos/" + String(GITHUB_USER) + "/" +
                String(GITHUB_REPO) + "/contents/" + filePath;
 
-  http.begin(client, url);
+  if (!http.begin(client, url)) {
+    Serial.println("[GitHub] http.begin failed");
+    return false;
+  }
+  http.setTimeout(15000);
   http.addHeader("Authorization", "Bearer " + String(GITHUB_TOKEN));
   http.addHeader("Accept", "application/vnd.github+json");
+  http.addHeader("X-GitHub-Api-Version", "2022-11-28");
   http.addHeader("Content-Type", "application/json");
   http.addHeader("User-Agent", "ESP32-Sensor");
 
   String encoded = base64::encode(jsonData);
-  // Strip any newlines base64::encode might insert
+  // Strip any newlines in case the encoder inserts them
   encoded.replace("\n", "");
   encoded.replace("\r", "");
 
   String payload = "{\"message\":\"Add sensor reading " + filePath +
+                   "\",\"branch\":\"" + String(GITHUB_BRANCH) +
                    "\",\"content\":\"" + encoded + "\"}";
 
   int responseCode = http.PUT(payload);
   Serial.printf("[GitHub] HTTP Response: %d\n", responseCode);
-  if (responseCode != 200 && responseCode != 201) {
+  bool ok = (responseCode == 200 || responseCode == 201);
+  if (!ok) {
+    // 401 = bad token, 403/404 = token has no write access to this repo,
+    // 422 = file already exists, negative = network/TLS error
     Serial.println(http.getString());
   }
   http.end();
+  return ok;
+}
+
+// Formats a number for JSON, or "null" if the sensor gave no valid value.
+String jsonNum(float v, int decimals, bool valid = true) {
+  if (!valid || isnan(v) || isinf(v)) return "null";
+  return String(v, decimals);
 }
 
 void takeAndUploadMeasurement() {
   Serial.println("\n=== Taking Scheduled Measurement ===");
 
   // 1. Read BME280
-  float airTemp  = bme.readTemperature();
-  float humidity = bme.readHumidity();
-  float pressure = bme.readPressure() / 100.0F; // hPa
+  float airTemp  = bmeOK ? bme.readTemperature() : NAN;
+  float humidity = bmeOK ? bme.readHumidity() : NAN;
+  float pressure = bmeOK ? bme.readPressure() / 100.0F : NAN; // hPa
 
-  // 2. Read DS18B20
+  // 2. Read DS18B20 (-127 means the probe was not found)
   ds18b20.requestTemperatures();
   float waterTemp = ds18b20.getTempCByIndex(0);
+  bool waterOK = (waterTemp != DEVICE_DISCONNECTED_C);
+  if (!waterOK) Serial.println("[DS18B20] Probe not detected, water_temp_c will be null");
 
   // 3. Read Gas Sensors (raw voltages; plug in Rs/R0 curve formulas once calibrated)
   float vMQ136 = readVoltage(PIN_MQ136);
@@ -187,38 +228,36 @@ void takeAndUploadMeasurement() {
   float vPH = readVoltage(PIN_PH);
   float ph  = PH_SLOPE * vPH + PH_OFFSET;
 
-  // 5. Build JSON payload
+  // 5. Need a real clock for the filename and timestamp
+  if (!ensureTime()) {
+    Serial.println("[Time] No NTP time, skipping this upload.");
+    return;
+  }
   String timestamp = getISOTimestamp();
-  char jsonBuffer[512];
-  snprintf(jsonBuffer, sizeof(jsonBuffer),
-    "{\n"
-    "  \"device\": \"%s\",\n"
-    "  \"timestamp\": \"%s\",\n"
-    "  \"water_temp_c\": %.2f,\n"
-    "  \"ph\": %.2f,\n"
-    "  \"ph_voltage\": %.3f,\n"
-    "  \"mq136_h2s_voltage\": %.3f,\n"
-    "  \"mq137_nh3_voltage\": %.3f,\n"
-    "  \"mq4_ch4_voltage\": %.3f,\n"
-    "  \"air_temp_c\": %.2f,\n"
-    "  \"humidity_percent\": %.1f,\n"
-    "  \"pressure_hpa\": %.1f\n"
-    "}",
-    DEVICE_ID, timestamp.c_str(),
-    isnan(waterTemp) ? -999.0 : waterTemp,
-    ph, vPH,
-    vMQ136, vMQ137, vMQ4,
-    isnan(airTemp) ? -999.0 : airTemp,
-    isnan(humidity) ? -999.0 : humidity,
-    isnan(pressure) ? -999.0 : pressure
-  );
+  String filename  = getTimestampFilename();
 
-  String jsonData = String(jsonBuffer);
+  // 6. Build JSON payload (keys must match dashboard/index.html METRICS)
+  String jsonData = "{\n";
+  jsonData += "  \"device\": \"" + String(DEVICE_ID) + "\",\n";
+  jsonData += "  \"timestamp\": \"" + timestamp + "\",\n";
+  jsonData += "  \"water_temp_c\": "      + jsonNum(waterTemp, 2, waterOK) + ",\n";
+  jsonData += "  \"ph\": "                + jsonNum(ph, 2) + ",\n";
+  jsonData += "  \"ph_voltage\": "        + jsonNum(vPH, 3) + ",\n";
+  jsonData += "  \"mq136_h2s_voltage\": " + jsonNum(vMQ136, 3) + ",\n";
+  jsonData += "  \"mq137_nh3_voltage\": " + jsonNum(vMQ137, 3) + ",\n";
+  jsonData += "  \"mq4_ch4_voltage\": "   + jsonNum(vMQ4, 3) + ",\n";
+  jsonData += "  \"air_temp_c\": "        + jsonNum(airTemp, 2) + ",\n";
+  jsonData += "  \"humidity_percent\": "  + jsonNum(humidity, 1) + ",\n";
+  jsonData += "  \"pressure_hpa\": "      + jsonNum(pressure, 1) + "\n";
+  jsonData += "}";
   Serial.println(jsonData);
 
-  // 6. Push to GitHub
-  String filename = getTimestampFilename();
-  uploadToGitHub(jsonData, filename);
+  // 7. Push to GitHub (retry a couple of times on failure)
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    if (uploadToGitHub(jsonData, filename)) return;
+    Serial.printf("[GitHub] Upload attempt %d failed\n", attempt);
+    delay(5000);
+  }
 }
 
 // ================= SETUP & LOOP =======================
@@ -242,7 +281,7 @@ void setup() {
   analogSetPinAttenuation(PIN_PH,    ADC_11db);
 
   ensureWiFi();
-  configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+  Serial.println(ensureTime() ? "[Time] Clock synced" : "[Time] Clock not synced yet, will retry before upload");
 
   // Start initial warm-up right away on boot so the first measurement happens after WARMUP_MQ_MS
   lastMeasureTime = millis();

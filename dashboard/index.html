@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>ESP32 Sensor Monitor</title>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
     <style>
         :root { --bg:#f4f6f8; --card:#fff; --text:#222; --muted:#666; --line:#e6e9ec; }
         * { box-sizing:border-box; }
@@ -48,7 +48,7 @@
 </div>
 
 <h1>ESP32 Sensor Monitor</h1>
-<div class="subtitle" id="deviceLine">Device: —</div>
+<div class="subtitle" id="deviceLine">Device: --</div>
 
 <div class="toolbar">
     <div class="seg" id="viewSeg">
@@ -99,15 +99,41 @@ const GH = {
 const REFRESH_MS = 5 * 60 * 1000;   // auto-refresh every 5 min
 const MAX_FILES  = 600;             // safety cap on how many files to fetch at once
 
-// Metric definitions: JSON key, label, unit, colour.
+// Metric definitions. `keys` lists the JSON key the current firmware
+// (canalmoniterreal.ino) writes first, then older key names so files from
+// earlier firmware still chart. `oldFormatBad: true` means values from
+// old-format files are ignored (pH probe and DS18B20 were not wired then).
 const METRICS = [
-    { key:"ph",                    label:"pH",               unit:"",     color:"#6366f1" },
-    { key:"ph_raw_v",               label:"ph voltage",              unit:"V",  color:"#f59e0b" },
-    { key:"h2s_v",           label:"H2S",          unit:"V",  color:"#ef4444" },
-    { key:"nh3_v",         label:"NH3",      unit:"V",   color:"#f97316" },
-    { key:"methane_v",      label:"Methance",         unit:"V",    color:"#0ea5e9" },
-    { key:"probe_temperature_c",               label:"temp",              unit:"c",  color:"#10b981" }
+    { keys:["ph"],                                 label:"pH",                unit:"",    color:"#6366f1", dp:2, oldFormatBad:true },
+    { keys:["ph_voltage", "ph_raw_v"],             label:"pH voltage",        unit:"V",   color:"#f59e0b", dp:3, oldFormatBad:true },
+    { keys:["water_temp_c", "probe_temperature_c"],label:"Water temp",        unit:"°C",  color:"#10b981", dp:2, oldFormatBad:true },
+    { keys:["mq136_h2s_voltage", "h2s_v"],         label:"H2S (MQ-136)",      unit:"V",   color:"#ef4444", dp:3 },
+    { keys:["mq137_nh3_voltage", "nh3_v"],         label:"NH3 (MQ-137)",      unit:"V",   color:"#f97316", dp:3 },
+    { keys:["mq4_ch4_voltage", "methane_v"],       label:"Methane (MQ-4)",    unit:"V",   color:"#0ea5e9", dp:3 },
+    { keys:["air_temp_c"],                         label:"Air temp",          unit:"°C",  color:"#84cc16", dp:2 },
+    { keys:["humidity_percent"],                   label:"Humidity",          unit:"%",   color:"#14b8a6", dp:1 },
+    { keys:["pressure_hpa"],                       label:"Pressure",          unit:"hPa", color:"#a855f7", dp:1 },
 ];
+METRICS.forEach(m => m.key = m.keys[0]);
+
+// Values the firmware uses for "no reading" (-999 = NaN, -127 = DS18B20 not found).
+const SENTINELS = new Set([-999, -127]);
+
+// The ESP32 clock runs at UTC+7. Old firmware wrote local time but labelled it
+// "Z" (UTC). Such timestamps are re-read as +07:00.
+const DEVICE_UTC_OFFSET = "+07:00";
+
+// Pull a clean number for metric m out of reading r, or null.
+function metricValue(r, m) {
+    if (m.oldFormatBad && r._oldFormat) return null;
+    for (const k of m.keys) {
+        if (!(k in r)) continue;
+        const v = r[k];
+        if (typeof v !== "number" || !isFinite(v) || SENTINELS.has(v)) return null;
+        return v;
+    }
+    return null;
+}
 
 // ============================ STATE =====================================
 let ALL_NAMES = [];                 // every .json filename, sorted chronologically
@@ -132,15 +158,16 @@ function resolveRepo() {
 async function listFiles() {
     const { owner, repo, branch, dataPath } = resolveRepo();
 
-    // 1) GitHub Contents API (works for public repos, no auth)
+    // 1) GitHub Git Trees API (public repo, no auth). Unlike the Contents API
+    //    it is not capped at 1,000 files per folder.
     if (owner && repo) {
         try {
-            const url = `https://api.github.com/repos/${owner}/${repo}/contents/${dataPath}?ref=${branch}`;
+            const url = `https://api.github.com/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch + ":" + dataPath)}`;
             const r = await fetch(url, { headers: { "Accept": "application/vnd.github+json" }, cache: "no-store" });
             if (r.ok) {
-                const arr = await r.json();
-                if (Array.isArray(arr)) return cleanNames(arr.filter(x => x.type === "file").map(x => x.name));
-            } else if (r.status === 403) {
+                const j = await r.json();
+                if (Array.isArray(j.tree)) return cleanNames(j.tree.filter(x => x.type === "blob").map(x => x.path));
+            } else if (r.status === 403 || r.status === 429) {
                 console.warn("GitHub API rate-limited; trying index.json fallback.");
             }
         } catch (e) { console.warn("GitHub API list failed:", e.message); }
@@ -173,18 +200,37 @@ function cleanNames(list) {
 }
 
 // ==================== FETCH + NORMALISE ONE FILE ========================
-// Handles both shapes: { readings:[...] } (test) and { timestamp, ... } (esp32).
+// Handles both shapes: { readings:[...] } and { timestamp, ... } (esp32).
 function normalize(obj) {
     if (obj && Array.isArray(obj.readings)) return obj.readings;
     if (obj && obj.timestamp) return [obj];
     return [];
+}
+// Hardcoded sample JSON from the test sketch (h2s_ppm, co2_ppm, ...).
+// Not a real sensor reading, so it is skipped.
+function isFakeTestReading(r) {
+    return "co2_ppm" in r || "dissolved_oxygen_mg_l" in r || "h2s_ppm" in r;
+}
+// Real time of a reading in ms. Fixes old "...Z" timestamps that were really UTC+7.
+function readingTime(r) {
+    let ts = String(r.timestamp);
+    if (r._oldFormat && ts.endsWith("Z")) ts = ts.slice(0, -1) + DEVICE_UTC_OFFSET;
+    return +new Date(ts);
 }
 async function getReadings(name) {
     if (CACHE.has(name)) return CACHE.get(name);
     let readings = [];
     try {
         const r = await fetch(REL_DIR + name, { cache: "no-store" });
-        if (r.ok) readings = normalize(await r.json()).filter(x => x && x.timestamp);
+        if (r.ok) readings = normalize(await r.json())
+            .filter(x => x && x.timestamp && !isFakeTestReading(x))
+            .map(x => {
+                // Old firmware used ph_raw_v / h2s_v etc. New firmware uses ph_voltage etc.
+                x._oldFormat = !("ph_voltage" in x) && ("ph_raw_v" in x || "h2s_v" in x);
+                x._t = readingTime(x);
+                return x;
+            })
+            .filter(x => !isNaN(x._t) && new Date(x._t).getFullYear() > 2000);
     } catch (e) { /* leave empty */ }
     CACHE.set(name, readings);
     return readings;
@@ -197,8 +243,8 @@ function mean(nums) {
 }
 function avgReadings(readings) {
     const out = {};
-    for (const m of METRICS) out[m.key] = mean(readings.map(r => r[m.key]));
-    const ts = readings.map(r => +new Date(r.timestamp)).filter(n => !isNaN(n));
+    for (const m of METRICS) out[m.key] = mean(readings.map(r => metricValue(r, m)));
+    const ts = readings.map(r => r._t).filter(n => !isNaN(n));
     out._t = ts.length ? new Date(ts.reduce((a, b) => a + b, 0) / ts.length) : null;
     return out;
 }
@@ -235,11 +281,13 @@ async function buildDaily(days) {
     let names = ALL_NAMES.filter(name => { const d = fileDate(name); return !d || d >= margin; });
     if (names.length > MAX_FILES) names = names.slice(-MAX_FILES);
 
-    let all = [];
-    await Promise.all(names.map(async name => { all = all.concat(await getReadings(name)); }));
+    // Collect per-file arrays first, then flatten. (all = all.concat(await ...) inside
+    // Promise.all loses data, because each call reads `all` before its await.)
+    const perFile = await Promise.all(names.map(name => getReadings(name)));
+    const all = perFile.flat();
 
     const byDay = {};
-    for (const r of all) { const k = localDayKey(r.timestamp); (byDay[k] = byDay[k] || []).push(r); }
+    for (const r of all) { const k = localDayKey(r._t); (byDay[k] = byDay[k] || []).push(r); }
     const keys = Object.keys(byDay).sort().slice(-days);   // last `days` local days present
     const rows = keys.map(k => { const a = avgReadings(byDay[k]); a._day = k; a._nDay = byDay[k].length; return a; });
     const labels = keys.map(k => { const [y,mo,d] = k.split("-"); return mo + "-" + d; });
@@ -253,17 +301,17 @@ async function updateCards() {
     for (let i = ALL_NAMES.length - 1; i >= 0 && !latest; i--) {
         const rs = await getReadings(ALL_NAMES[i]);
         if (rs.length) {
-            rs.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+            rs.sort((a, b) => a._t - b._t);
             latest = rs[rs.length - 1];
         }
     }
     if (latest) device = latest.device;
     document.getElementById("deviceLine").textContent =
-        "Device: " + (device || "—") +
-        (latest ? "  ·  latest reading " + new Date(latest.timestamp).toLocaleString() : "");
+        "Device: " + (device || "--") +
+        (latest ? "  ·  latest reading " + new Date(latest._t).toLocaleString() : "");
     document.getElementById("cards").innerHTML = METRICS.map(m => {
-        const v = latest ? latest[m.key] : undefined;
-        const val = (v === undefined || v === null) ? "--" : v;
+        const v = latest ? metricValue(latest, m) : null;
+        const val = (v === null) ? "--" : v.toFixed(m.dp);
         const unit = m.unit ? ' <span class="card-unit">' + m.unit + '</span>' : "";
         return '<div class="card"><div class="card-name">' + m.label + '</div>' +
                '<div class="card-value">' + val + unit + '</div></div>';
@@ -294,7 +342,7 @@ function drawCharts(labels, rows, pointLabel) {
                     legend: { display: false },
                     tooltip: { callbacks: { label: ctx => {
                         const v = ctx.parsed.y;
-                        return (v === null ? "—" : v.toFixed(2)) + (m.unit ? " " + m.unit : "");
+                        return (v === null ? "--" : v.toFixed(m.dp)) + (m.unit ? " " + m.unit : "");
                     } } }
                 },
                 scales: {
