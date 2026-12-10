@@ -1,0 +1,2 @@
+# Real credentials. Copy secrets.example.h to secrets.h and fill it in locally.
+secrets.h

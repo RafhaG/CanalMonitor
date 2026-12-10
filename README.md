@@ -3,44 +3,43 @@
 ## Project Logo
 ![Sulphide Shadows Logo](logo.jpg)
 
+## What it does
 
-configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+An ESP32 reads canal sensors every 2 hours and pushes one JSON file per reading
+into the `data/` folder of this repo through the GitHub API. The dashboard in
+`dashboard/index.html` (served by GitHub Pages) reads those files and charts them.
 
-String getTimestampFilename() {
-  struct tm timeinfo;
+Sensors: MQ-136 (H2S), MQ-137 (NH3), MQ-4 (CH4), pH probe, DS18B20 (water temp),
+BME280 (air temp, humidity, pressure).
 
-  if (!getLocalTime(&timeinfo)) {
-    Serial.println("Failed to get time");
-    return "data/unknown.json";
-  }
+## Flashing the ESP32
 
-  char filename[50];
+1. Open `canalMoniterCode/canalmoniterreal/canalmoniterreal.ino` in the Arduino IDE.
+2. In that same folder, copy `secrets.example.h` to `secrets.h`.
+3. Fill in `secrets.h`: WiFi name and password, GitHub token, device ID.
+   The token should be a fine-grained token with access to only this repo and
+   **Contents: Read and write**.
+4. Install libraries: Adafruit BME280, Adafruit Unified Sensor, OneWire, DallasTemperature.
+5. Board: ESP32 Dev Module (esp32 by Espressif). Upload and open Serial Monitor at 115200.
 
-  strftime(
-    filename,
-    sizeof(filename),
-    "data/%Y-%m-%d_%H-%M.json",
-    &timeinfo
-  );
+`secrets.h` is in `.gitignore`. Never commit it.
 
-  return String(filename);
-}
+## JSON format written by the firmware
 
-String jsonData = R"({
+```json
+{
   "device": "esp32-01",
-  "timestamp": "2026-09-27T15:00:00Z",
-  "ph": 6.82,
-  "h2s_ppm": 2.14,
-  "methane_ppm": 184,
-  "temperature_c": 28.4,
-  "humidity_percent": 71.2,
-  "co2_ppm": 618,
-  "dissolved_oxygen_mg_l": 7.31
-})";
+  "timestamp": "2026-12-10T15:05:08+07:00",
+  "water_temp_c": 29.10,
+  "ph": 7.05,
+  "ph_voltage": 2.450,
+  "mq136_h2s_voltage": 0.440,
+  "mq137_nh3_voltage": 1.310,
+  "mq4_ch4_voltage": 1.900,
+  "air_temp_c": 30.20,
+  "humidity_percent": 75.0,
+  "pressure_hpa": 1009.8
+}
+```
 
-String filename = getTimestampFilename();
-
-uploadToGitHub(
-  jsonData,
-  filename
-);
+A sensor that gives no valid value is written as `null`.
