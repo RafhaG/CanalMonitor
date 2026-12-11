@@ -14,7 +14,7 @@ BME280 (air temp, humidity, pressure).
 
 ## How the device runs
 
-- Takes a reading every 30 minutes, on the clock (:00 and :30).
+- Takes a reading every 2 hours, on the clock (00:00, 02:00, 04:00 ... local time).
 - Between readings the ESP32 is in deep sleep and every sensor is powered off.
 - 5 minutes before a reading it wakes and powers the gas sensors, then the pH
   probe 1 minute before, then the temperature and air sensors 3 seconds before.

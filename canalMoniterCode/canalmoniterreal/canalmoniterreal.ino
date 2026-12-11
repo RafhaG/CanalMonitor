@@ -30,13 +30,18 @@
 // It wakes 5 minutes before each reading, warms the sensors up in stages
 // (sleeping lightly while it waits), takes the reading, turns the sensors
 // off, uploads over WiFi, then deep-sleeps until the next wake-up.
-// Readings land on the clock: with 30 minutes they happen at :00 and :30.
+// Readings land on the clock: with 120 minutes they happen at 00:00, 02:00,
+// 04:00 ... local time.
 // Right after power-on (or reset) it does one reading straight away, so you
 // can check it works without waiting for the next :00 or :30.
 
-// 1. Minutes between readings. Use a number that divides 60 (10, 15, 20, 30, 60).
-//    30 = 2 readings per hour. Must be longer than the MQ warm-up below.
-const unsigned long MEASURE_INTERVAL_MIN = 30;
+// 1. Minutes between readings. 120 = one reading every 2 hours.
+//    Use a number that divides 1440 (e.g. 30, 60, 120, 180). Must be longer
+//    than the MQ warm-up below.
+const unsigned long MEASURE_INTERVAL_MIN = 120;
+
+// Local time zone offset from UTC, in seconds (UTC+7)
+const long TZ_OFFSET_S = 7L * 3600L;
 
 // 2. Set how early each sensor group turns ON before the measurement
 const unsigned long WARMUP_MQ_MS  = 5UL * 60UL * 1000UL;  // 5 minutes for MQ-136, MQ-137, MQ-4
@@ -169,7 +174,7 @@ bool ensureTime(uint32_t timeoutMs = 15000) {
   if (clockIsSet()) return true;
   ensureWiFi();
   if (WiFi.status() != WL_CONNECTED) return false;
-  configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+  configTime(TZ_OFFSET_S, 0, "pool.ntp.org", "time.nist.gov");
   struct tm timeinfo;
   return getLocalTime(&timeinfo, timeoutMs);
 }
@@ -362,7 +367,7 @@ void runCycle() {
   if (haveReading) {   // ensureWiFi() inside the upload turns the 4G stick on
     uploadWithRetry(jsonData, filename);
     // WiFi is up anyway: refresh the clock from NTP so it doesn't drift
-    configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+    configTime(TZ_OFFSET_S, 0, "pool.ntp.org", "time.nist.gov");
     delay(2000);
   }
   wifiOff();
@@ -377,9 +382,10 @@ uint64_t secondsUntilNextWake() {
   }
   time_t now;
   time(&now);
-  // Slots are whole multiples of the interval (UTC+7 is a whole number of
-  // hours, so 30 min slots land on :00 and :30 local time too).
-  long nextSlot = ((long)(now / intervalS) + 1) * intervalS;
+  // Slots are whole multiples of the interval counted in LOCAL time,
+  // so a 2 hour interval lands on 00:00, 02:00, 04:00 ... local.
+  long localNow = (long)now + TZ_OFFSET_S;
+  long nextSlot = ((localNow / intervalS) + 1) * intervalS - TZ_OFFSET_S;
   long wake = nextSlot - warmupS;
   if (wake - (long)now < 30) wake += intervalS;  // too close or past: take the next one
   return (uint64_t)(wake - (long)now);
