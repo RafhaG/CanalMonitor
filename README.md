@@ -12,6 +12,21 @@ into the `data/` folder of this repo through the GitHub API. The dashboard in
 Sensors: MQ-136 (H2S), MQ-137 (NH3), MQ-4 (CH4), pH probe, DS18B20 (water temp),
 BME280 (air temp, humidity, pressure).
 
+## How the device runs
+
+- Takes a reading every 2 hours, on the clock (00:00, 02:00, 04:00 ... local time).
+- Between readings the ESP32 is in deep sleep and every sensor is powered off.
+- 5 minutes before a reading it wakes and powers the gas sensors, then the pH
+  probe 1 minute before, then the temperature and air sensors 3 seconds before.
+- After the reading the sensors turn off, the 4G stick turns on, the reading is
+  uploaded, the 4G stick turns off, and the board goes back to deep sleep.
+- Right after power-on or reset it does one reading straight away, so you can
+  check it works.
+
+Power pins: GPIO 25 (MQ sensors), 26 (pH), 27 (BME280 + DS18B20), 13 (4G stick).
+If your relay board switches ON when its input is LOW, set `POWER_ON_LEVEL` to
+`LOW` near the top of the sketch.
+
 ## Flashing the ESP32
 
 1. Open `canalMoniterCode/canalmoniterreal/canalmoniterreal.ino` in the Arduino IDE.
