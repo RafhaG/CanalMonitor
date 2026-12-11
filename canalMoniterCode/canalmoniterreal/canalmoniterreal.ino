@@ -9,6 +9,8 @@
 #include <HTTPClient.h>
 #include <base64.h>   // ESP32 core's base64 (lowercase). "Base64.h" is a different library.
 #include <time.h>
+#include <esp_sleep.h>
+#include <driver/gpio.h>
 
 // ================= SECRETS (FILL THESE IN) ============
 // WiFi name/password, GitHub token, repo and device ID live in secrets.h,
@@ -23,9 +25,18 @@
 
 // ================= USER CONFIGURATION =================
 
-// 1. Set how often you want a measurement uploaded (in milliseconds)
-// Examples: 10 min = 600000UL | 15 min = 900000UL | 1 hour = 3600000UL
-const unsigned long MEASURE_INTERVAL_MS = 2UL * 60UL * 60UL * 1000UL; // 2 hours (7,200,000 ms)
+// HOW IT RUNS
+// The board deep-sleeps between readings, with every sensor powered OFF.
+// It wakes 5 minutes before each reading, warms the sensors up in stages
+// (sleeping lightly while it waits), takes the reading, turns the sensors
+// off, uploads over WiFi, then deep-sleeps until the next wake-up.
+// Readings land on the clock: with 30 minutes they happen at :00 and :30.
+// Right after power-on (or reset) it does one reading straight away, so you
+// can check it works without waiting for the next :00 or :30.
+
+// 1. Minutes between readings. Use a number that divides 60 (10, 15, 20, 30, 60).
+//    30 = 2 readings per hour. Must be longer than the MQ warm-up below.
+const unsigned long MEASURE_INTERVAL_MIN = 30;
 
 // 2. Set how early each sensor group turns ON before the measurement
 const unsigned long WARMUP_MQ_MS  = 5UL * 60UL * 1000UL;  // 5 minutes for MQ-136, MQ-137, MQ-4
@@ -41,10 +52,20 @@ const unsigned long WARMUP_ENV_MS = 3UL * 1000UL;         // 3 seconds for BME28
 #define PIN_PH        33     // pH  (via voltage divider)
 // I2C default: SDA = 21, SCL = 22
 
-// Sensor Power Control Pins (connect to MOSFET gates or relay inputs)
+// Power Control Pins (connect to relay inputs or MOSFET gates)
 #define PIN_PWR_MQ    25     // Controls 5V rail for MQ-136, MQ-137, MQ-4
 #define PIN_PWR_PH    26     // Controls 5V rail for pH module
 #define PIN_PWR_ENV   27     // Controls 3.3V rail for BME280 & DS18B20
+#define PIN_PWR_MODEM 13     // Controls 5V to the 4G USB WiFi stick
+
+// What level turns a channel ON. Most 4-channel relay boards switch ON when
+// the input is LOW: if yours clicks ON when the pin is LOW, set this to LOW.
+// MOSFET gates are usually HIGH = ON.
+#define POWER_ON_LEVEL  HIGH
+#define POWER_OFF_LEVEL (POWER_ON_LEVEL == HIGH ? LOW : HIGH)
+
+// How long the 4G stick needs after power-on before its WiFi is ready
+const unsigned long MODEM_BOOT_MS = 45UL * 1000UL;
 
 // ================= CALIBRATION CONSTANTS ==============
 const float ADC_MAX      = 4095.0;
@@ -59,31 +80,36 @@ Adafruit_BME280 bme;
 OneWire oneWire(PIN_ONEWIRE);
 DallasTemperature ds18b20(&oneWire);
 
-unsigned long lastMeasureTime = 0;
 bool mqPowered  = false;
 bool phPowered  = false;
 bool envPowered = false;
-bool firstRun   = true;
+bool modemPowered = false;
 bool bmeOK      = false;
+
+// Survives deep sleep (lives in RTC memory), reset on power-on.
+RTC_DATA_ATTR uint32_t wakeCount = 0;
+
+const gpio_num_t POWER_PINS[] = { (gpio_num_t)PIN_PWR_MQ, (gpio_num_t)PIN_PWR_PH,
+                                  (gpio_num_t)PIN_PWR_ENV, (gpio_num_t)PIN_PWR_MODEM };
 
 // ================= HELPER FUNCTIONS ===================
 void setMQPower(bool on) {
   if (mqPowered == on) return;
-  digitalWrite(PIN_PWR_MQ, on ? HIGH : LOW);
+  digitalWrite(PIN_PWR_MQ, on ? POWER_ON_LEVEL : POWER_OFF_LEVEL);
   mqPowered = on;
   Serial.println(on ? "[PWR] MQ Gas Sensors ON (warming up...)" : "[PWR] MQ Gas Sensors OFF");
 }
 
 void setPHPower(bool on) {
   if (phPowered == on) return;
-  digitalWrite(PIN_PWR_PH, on ? HIGH : LOW);
+  digitalWrite(PIN_PWR_PH, on ? POWER_ON_LEVEL : POWER_OFF_LEVEL);
   phPowered = on;
   Serial.println(on ? "[PWR] pH Sensor ON (stabilizing...)" : "[PWR] pH Sensor OFF");
 }
 
 void setEnvPower(bool on) {
   if (envPowered == on) return;
-  digitalWrite(PIN_PWR_ENV, on ? HIGH : LOW);
+  digitalWrite(PIN_PWR_ENV, on ? POWER_ON_LEVEL : POWER_OFF_LEVEL);
   envPowered = on;
   if (on) {
     delay(50); // Brief rail settle before I2C/OneWire init
@@ -94,8 +120,24 @@ void setEnvPower(bool on) {
   Serial.println(on ? "[PWR] BME280 & DS18B20 ON" : "[PWR] BME280 & DS18B20 OFF");
 }
 
+void lightSleepMs(unsigned long ms);
+
+// Turns the 4G stick on (and waits for it to boot) or off.
+void setModemPower(bool on) {
+  if (modemPowered == on) return;
+  digitalWrite(PIN_PWR_MODEM, on ? POWER_ON_LEVEL : POWER_OFF_LEVEL);
+  modemPowered = on;
+  if (on) {
+    Serial.printf("[PWR] 4G stick ON, waiting %lu s for it to boot\n", MODEM_BOOT_MS / 1000UL);
+    lightSleepMs(MODEM_BOOT_MS);
+  } else {
+    Serial.println("[PWR] 4G stick OFF");
+  }
+}
+
 void ensureWiFi() {
   if (WiFi.status() == WL_CONNECTED) return;
+  setModemPower(true);
   Serial.print("Connecting to WiFi");
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
@@ -108,14 +150,47 @@ void ensureWiFi() {
   Serial.println(WiFi.status() == WL_CONNECTED ? " Connected!" : " Failed!");
 }
 
+// WiFi radio off and 4G stick off
+void wifiOff() {
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  setModemPower(false);
+}
+
+// True if the clock holds a real date. The clock keeps running through
+// deep sleep, so after the first NTP sync this stays true until power-off.
+bool clockIsSet() {
+  struct tm timeinfo;
+  return getLocalTime(&timeinfo, 10);
+}
+
 // Waits for NTP time. Returns false if the clock is still not set.
 bool ensureTime(uint32_t timeoutMs = 15000) {
-  struct tm timeinfo;
-  if (getLocalTime(&timeinfo, 100)) return true;
+  if (clockIsSet()) return true;
   ensureWiFi();
   if (WiFi.status() != WL_CONNECTED) return false;
   configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+  struct tm timeinfo;
   return getLocalTime(&timeinfo, timeoutMs);
+}
+
+// Keep the sensor power pins at their current level while the chip sleeps,
+// so the MOSFETs don't float and switch sensors on by accident.
+void holdPowerPins(bool hold) {
+  for (gpio_num_t pin : POWER_PINS) {
+    if (hold) gpio_hold_en(pin); else gpio_hold_dis(pin);
+  }
+}
+
+// Light sleep: CPU paused, RAM and pin states kept, wakes after ms.
+// Used while sensors warm up, instead of burning power in delay().
+void lightSleepMs(unsigned long ms) {
+  if (ms == 0) return;
+  Serial.flush();
+  holdPowerPins(true);
+  esp_sleep_enable_timer_wakeup((uint64_t)ms * 1000ULL);
+  esp_light_sleep_start();
+  holdPowerPins(false);
 }
 
 String getTimestampFilename() {
@@ -205,8 +280,9 @@ String jsonNum(float v, int decimals, bool valid = true) {
   return String(v, decimals);
 }
 
-void takeAndUploadMeasurement() {
-  Serial.println("\n=== Taking Scheduled Measurement ===");
+// Reads every sensor and builds the JSON. Returns false if there is no clock.
+bool takeMeasurement(String& jsonData, String& filename) {
+  Serial.println("\n=== Taking Measurement ===");
 
   // 1. Read BME280
   float airTemp  = bmeOK ? bme.readTemperature() : NAN;
@@ -230,14 +306,14 @@ void takeAndUploadMeasurement() {
 
   // 5. Need a real clock for the filename and timestamp
   if (!ensureTime()) {
-    Serial.println("[Time] No NTP time, skipping this upload.");
-    return;
+    Serial.println("[Time] No NTP time, skipping this reading.");
+    return false;
   }
   String timestamp = getISOTimestamp();
-  String filename  = getTimestampFilename();
+  filename = getTimestampFilename();
 
   // 6. Build JSON payload (keys must match dashboard/index.html METRICS)
-  String jsonData = "{\n";
+  jsonData = "{\n";
   jsonData += "  \"device\": \"" + String(DEVICE_ID) + "\",\n";
   jsonData += "  \"timestamp\": \"" + timestamp + "\",\n";
   jsonData += "  \"water_temp_c\": "      + jsonNum(waterTemp, 2, waterOK) + ",\n";
@@ -251,8 +327,11 @@ void takeAndUploadMeasurement() {
   jsonData += "  \"pressure_hpa\": "      + jsonNum(pressure, 1) + "\n";
   jsonData += "}";
   Serial.println(jsonData);
+  return true;
+}
 
-  // 7. Push to GitHub (retry a couple of times on failure)
+// Push to GitHub, retrying a couple of times on failure.
+void uploadWithRetry(const String& jsonData, const String& filename) {
   for (int attempt = 1; attempt <= 3; attempt++) {
     if (uploadToGitHub(jsonData, filename)) return;
     Serial.printf("[GitHub] Upload attempt %d failed\n", attempt);
@@ -260,17 +339,77 @@ void takeAndUploadMeasurement() {
   }
 }
 
+// One full cycle: staged warm-up, reading, sensors off, upload.
+void runCycle() {
+  // MQ heaters first (longest warm-up)
+  setMQPower(true);
+  lightSleepMs(WARMUP_MQ_MS - WARMUP_PH_MS);
+
+  setPHPower(true);
+  lightSleepMs(WARMUP_PH_MS - WARMUP_ENV_MS);
+
+  setEnvPower(true);
+  delay(WARMUP_ENV_MS);
+
+  String jsonData, filename;
+  bool haveReading = takeMeasurement(jsonData, filename);
+
+  // Sensors off before WiFi, so heaters and radio don't draw at the same time
+  setMQPower(false);
+  setPHPower(false);
+  setEnvPower(false);
+
+  if (haveReading) {   // ensureWiFi() inside the upload turns the 4G stick on
+    uploadWithRetry(jsonData, filename);
+    // WiFi is up anyway: refresh the clock from NTP so it doesn't drift
+    configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+    delay(2000);
+  }
+  wifiOff();
+}
+
+// Seconds until the next wake-up, which is WARMUP_MQ before the next reading slot.
+uint64_t secondsUntilNextWake() {
+  const long intervalS = (long)MEASURE_INTERVAL_MIN * 60L;
+  const long warmupS   = (long)(WARMUP_MQ_MS / 1000UL);
+  if (!clockIsSet()) {
+    return intervalS - warmupS;  // no clock: just wait one interval
+  }
+  time_t now;
+  time(&now);
+  // Slots are whole multiples of the interval (UTC+7 is a whole number of
+  // hours, so 30 min slots land on :00 and :30 local time too).
+  long nextSlot = ((long)(now / intervalS) + 1) * intervalS;
+  long wake = nextSlot - warmupS;
+  if (wake - (long)now < 30) wake += intervalS;  // too close or past: take the next one
+  return (uint64_t)(wake - (long)now);
+}
+
+void goToDeepSleep() {
+  uint64_t sleepS = secondsUntilNextWake();
+  Serial.printf("[Sleep] Deep sleep for %llu s (wake #%u done)\n", (unsigned long long)sleepS, (unsigned)wakeCount);
+  Serial.flush();
+  for (gpio_num_t pin : POWER_PINS) digitalWrite(pin, POWER_OFF_LEVEL);
+  holdPowerPins(true);
+  gpio_deep_sleep_hold_en();
+  esp_sleep_enable_timer_wakeup(sleepS * 1000000ULL);
+  esp_deep_sleep_start();
+}
+
 // ================= SETUP & LOOP =======================
+// Every wake from deep sleep starts again at setup(). loop() is never reached.
 void setup() {
   Serial.begin(115200);
-  delay(500);
+  delay(200);
+  wakeCount++;
 
-  pinMode(PIN_PWR_MQ, OUTPUT);
-  pinMode(PIN_PWR_PH, OUTPUT);
-  pinMode(PIN_PWR_ENV, OUTPUT);
-  digitalWrite(PIN_PWR_MQ, LOW);
-  digitalWrite(PIN_PWR_PH, LOW);
-  digitalWrite(PIN_PWR_ENV, LOW);
+  // Set every power pin to OFF, then release the hold left from deep sleep.
+  // Doing it in this order means nothing blips ON while the board wakes.
+  for (gpio_num_t pin : POWER_PINS) {
+    digitalWrite(pin, POWER_OFF_LEVEL);
+    pinMode(pin, OUTPUT);
+  }
+  holdPowerPins(false);
 
   Wire.begin(21, 22);
 
@@ -280,45 +419,19 @@ void setup() {
   analogSetPinAttenuation(PIN_MQ4,   ADC_11db);
   analogSetPinAttenuation(PIN_PH,    ADC_11db);
 
-  ensureWiFi();
-  Serial.println(ensureTime() ? "[Time] Clock synced" : "[Time] Clock not synced yet, will retry before upload");
+  bool timerWake = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER);
+  Serial.println(timerWake ? "\n[Boot] Woke from deep sleep" : "\n[Boot] Power-on or reset: doing one reading now");
 
-  // Start initial warm-up right away on boot so the first measurement happens after WARMUP_MQ_MS
-  lastMeasureTime = millis();
-  firstRun = true;
-  Serial.println("System booted. Running initial sensor warm-up before first reading...");
+  // Get the time first if the clock isn't set (first power-on), then WiFi off for warm-up
+  if (!clockIsSet()) {
+    Serial.println(ensureTime() ? "[Time] Clock synced" : "[Time] Clock not synced yet, will retry before upload");
+    wifiOff();
+  }
+
+  runCycle();
+  goToDeepSleep();
 }
 
 void loop() {
-  unsigned long now = millis();
-
-  // On boot, use WARMUP_MQ_MS as the first target so you don't wait a full interval on startup
-  unsigned long activeInterval = firstRun ? WARMUP_MQ_MS : MEASURE_INTERVAL_MS;
-  unsigned long elapsed = now - lastMeasureTime;
-
-  if (elapsed >= activeInterval) {
-    // Ensure everything was on if interval was ultra-short
-    setMQPower(true);
-    setPHPower(true);
-    setEnvPower(true);
-
-    takeAndUploadMeasurement();
-
-    lastMeasureTime = millis();
-    firstRun = false;
-
-    // Turn sensors OFF after reading (unless the next interval is shorter than warm-up)
-    if (MEASURE_INTERVAL_MS > WARMUP_MQ_MS)  setMQPower(false);
-    if (MEASURE_INTERVAL_MS > WARMUP_PH_MS)  setPHPower(false);
-    if (MEASURE_INTERVAL_MS > WARMUP_ENV_MS) setEnvPower(false);
-  } else {
-    unsigned long timeRemaining = activeInterval - elapsed;
-
-    // Staggered power-on ahead of measurement time
-    if (timeRemaining <= WARMUP_MQ_MS)  setMQPower(true);
-    if (timeRemaining <= WARMUP_PH_MS)  setPHPower(true);
-    if (timeRemaining <= WARMUP_ENV_MS) setEnvPower(true);
-  }
-
-  delay(250);
+  // Not used: the board deep-sleeps at the end of setup().
 }
